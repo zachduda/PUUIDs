@@ -6,6 +6,8 @@ import org.bukkit.configuration.file.YamlConfiguration;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
@@ -31,8 +33,21 @@ public final class FileStore {
 
     public static final String TEMP_SUFFIX = ".tmp";
 
-    /** Held for every load-modify-save of a player file, since several threads write them. */
-    public static final Object LOCK = new Object();
+    // Load-modify-save of one file is serialised; different files can be written at once.
+    private static final int LOCK_STRIPES = 64;
+    private static final Object[] LOCKS = new Object[LOCK_STRIPES];
+
+    static {
+        for (int i = 0; i < LOCK_STRIPES; i++) {
+            LOCKS[i] = new Object();
+        }
+    }
+
+    /** Held for every load-modify-save of this player file, since several threads write them. */
+    public static Object lockFor(File target) {
+        final int h = key(target).hashCode();
+        return LOCKS[(h ^ (h >>> 16)) & (LOCK_STRIPES - 1)];
+    }
 
     /** Told about every player file written or deleted, so indexes can follow. */
     public interface Listener {
@@ -474,7 +489,7 @@ public final class FileStore {
         final String data = config.saveToString();
         final File temp = new File(parent, target.getName() + TEMP_SUFFIX);
         try {
-            Files.writeString(temp.toPath(), data, StandardCharsets.UTF_8);
+            writeDurably(temp, data.getBytes(StandardCharsets.UTF_8));
             try {
                 Files.move(temp.toPath(), target.toPath(),
                         StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
@@ -491,7 +506,24 @@ public final class FileStore {
 
         final Listener notify = listener;
         if (notify != null) {
-            notify.saved(target, config);
+            try {
+                notify.saved(target, config);
+            } catch (RuntimeException err) {
+                // The file is already saved; a caller must not take this for a failed save.
+                log.warning("Unable to index " + target.getName() + " after saving it: " + err);
+            }
+        }
+    }
+
+    // Flushed to the disk before the rename, so a power loss can't leave an empty file in its place.
+    private static void writeDurably(File temp, byte[] bytes) throws IOException {
+        try (FileChannel channel = FileChannel.open(temp.toPath(), StandardOpenOption.CREATE,
+                StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
+            final ByteBuffer buffer = ByteBuffer.wrap(bytes);
+            while (buffer.hasRemaining()) {
+                channel.write(buffer);
+            }
+            channel.force(true);
         }
     }
 

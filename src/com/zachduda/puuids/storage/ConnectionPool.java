@@ -19,7 +19,7 @@ final class ConnectionPool {
     private static final long VALIDATE_AFTER_NANOS = TimeUnit.SECONDS.toNanos(30);
 
     private final Semaphore permits;
-    // Most recently used first, so the ones left idle longest age out at the tail.
+    // Most recently used first. Stale ones are found and closed when borrowed.
     private final ConcurrentLinkedDeque<Idle> idle = new ConcurrentLinkedDeque<>();
 
     private record Idle(Connection connection, long since) {
@@ -71,7 +71,12 @@ final class ConnectionPool {
         if (closed.get()) {
             closeQuietly(connection);
         } else {
-            idle.offerFirst(new Idle(connection, System.nanoTime()));
+            final Idle pooled = new Idle(connection, System.nanoTime());
+            idle.offerFirst(pooled);
+            // close() may have drained the pool between the check and the offer.
+            if (closed.get() && idle.remove(pooled)) {
+                closeQuietly(connection);
+            }
         }
         permits.release();
     }

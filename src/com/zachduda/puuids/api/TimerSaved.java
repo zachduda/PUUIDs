@@ -8,7 +8,8 @@ import org.jspecify.annotations.NonNull;
  * Fired asynchronously once a queued write has been saved to the player's file. It fires for every
  * plugin's writes, so check {@link #getPlugin()} before using {@link #getId()}.
  * <p>
- * It isn't fired for a write whose save failed, or for the final writes made while puuids shuts down.
+ * It isn't fired for a write whose save failed (see {@link TimerFailed}), or for the final writes made
+ * while puuids shuts down.
  */
 public class TimerSaved extends Event {
 

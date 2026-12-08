@@ -24,6 +24,9 @@ abstract class Op {
 
     abstract void bind(PreparedStatement ps) throws SQLException;
 
+    /** The same change, made to another table. */
+    abstract Op withTable(String other);
+
     private static String childPattern(String path) {
         final StringBuilder pattern = new StringBuilder(path.length() + 4);
         for (int i = 0; i < path.length(); i++) {
@@ -54,6 +57,10 @@ abstract class Op {
 
         String batchKey() {
             return "player";
+        }
+
+        Op withTable(String other) {
+            return this;
         }
 
         String sql() {
@@ -88,10 +95,18 @@ abstract class Op {
         private final long updated;
 
         Set(String table, String plugin, String uuid, String path, String value) {
+            this(table, plugin, uuid, path, value, System.currentTimeMillis());
+        }
+
+        private Set(String table, String plugin, String uuid, String path, String value, long updated) {
             super(table, plugin, uuid);
             this.path = path;
             this.value = value;
-            this.updated = System.currentTimeMillis();
+            this.updated = updated;
+        }
+
+        Op withTable(String other) {
+            return new Set(other, plugin, uuid, path, value, updated);
         }
 
         String batchKey() {
@@ -128,6 +143,10 @@ abstract class Op {
             this.path = path;
             this.self = self;
             this.children = children;
+        }
+
+        Op withTable(String other) {
+            return new Remove(other, plugin, uuid, path, self, children);
         }
 
         /** Only the row at the path, for a parent that has just become a section. */
@@ -180,6 +199,10 @@ abstract class Op {
 
         Clear(String table, String plugin, String uuid) {
             super(table, plugin, uuid);
+        }
+
+        Op withTable(String other) {
+            return new Clear(other, plugin, uuid);
         }
 
         String batchKey() {
