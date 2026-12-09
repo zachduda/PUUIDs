@@ -97,6 +97,8 @@ public class Main extends JavaPlugin implements Listener {
     /** Set once a file's play time has been synced with Minecraft's own statistic, so it only happens once. */
     static final String PLAYTIME_SYNCED = "Playtime-Synced";
     private static final long DAY_MS = 86_400_000L;
+    private static final int PLAYTIME_SYNCS_PER_TICK = 25;
+    private static final int ESSENTIALS_RESETS_PER_TICK = 20;
 
     // Lower-cased username -> UUID.
     private final Map<String, String> nameindex = new ConcurrentHashMap<>();
@@ -336,8 +338,8 @@ public class Main extends JavaPlugin implements Listener {
             final Statistic playstat = isFullySupported ? EnumUtil.getStatistic("PLAY_ONE_MINUTE", "PLAY_ONE_TICK") : null;
             final List<String> unknownfiles = new ArrayList<>();
             final List<String> unreadable = new ArrayList<>();
+            final List<PlaytimeSync> tosync = new ArrayList<>();
             int incomplete = 0;
-            int syncing = 0;
 
             for (File f : cachefiles) {
                 final String name = f.getName();
@@ -416,17 +418,7 @@ public class Main extends JavaPlugin implements Listener {
 
                     // Once per file: afterwards puuids' own count is kept, so a reset sticks.
                     if (playstat != null && !Boolean.TRUE.equals(data.get(PLAYTIME_SYNCED))) {
-                        final long vanilla = vanillaSeconds(uuid, playstat);
-                        if (vanilla >= 0) {
-                            debug("Minecraft's playtime for " + playername + " is " + vanilla / 60 + " minutes");
-                            Timer.queueFix(key, file -> {
-                                if (vanilla > file.getLong("Time-Played")) {
-                                    file.set("Time-Played", vanilla);
-                                }
-                                file.set(PLAYTIME_SYNCED, true);
-                            });
-                            syncing++;
-                        }
+                        tosync.add(new PlaytimeSync(key, uuid, playername));
                     }
 
                     if (debug) {
@@ -468,8 +460,9 @@ public class Main extends JavaPlugin implements Listener {
             if (incomplete > 0) {
                 debug(incomplete + " files only hold plugin data so far, for players who haven't joined since.");
             }
-            if (syncing > 0) {
-                getLogger().info("Syncing the play time of " + syncing + " players with Minecraft's own statistic (once per player).");
+            if (!tosync.isEmpty()) {
+                getLogger().info("Syncing the play time of " + tosync.size() + " players with Minecraft's own statistic (once per player).");
+                syncPlaytimes(tosync, playstat);
             }
 
             nameindexready = true;
@@ -491,6 +484,33 @@ public class Main extends JavaPlugin implements Listener {
         }
     }
 
+    private record PlaytimeSync(String key, String uuid, String name) {
+    }
+
+    // Statistics are read on the main thread, which owns them, a few files per tick.
+    private void syncPlaytimes(List<PlaytimeSync> pending, Statistic stat) {
+        final Iterator<PlaytimeSync> next = pending.iterator();
+        mpl.scheduling().globalRegionalScheduler().runAtFixedRate(task -> {
+            for (int i = 0; i < PLAYTIME_SYNCS_PER_TICK && next.hasNext(); i++) {
+                final PlaytimeSync sync = next.next();
+                final long vanilla = vanillaSeconds(sync.uuid(), stat);
+                if (vanilla < 0) {
+                    continue;
+                }
+                debug("Minecraft's playtime for " + sync.name() + " is " + vanilla / 60 + " minutes");
+                Timer.queueFix(sync.key(), file -> {
+                    if (vanilla > file.getLong("Time-Played")) {
+                        file.set("Time-Played", vanilla);
+                    }
+                    file.set(PLAYTIME_SYNCED, true);
+                });
+            }
+            if (!next.hasNext()) {
+                task.cancel();
+            }
+        }, 1L, 1L);
+    }
+
     /** Minecraft's play time statistic in seconds, or -1 if this server can't say. */
     private long vanillaSeconds(String uuid, Statistic stat) {
         try {
@@ -510,7 +530,7 @@ public class Main extends JavaPlugin implements Listener {
     // Deletes a file if it still meets the condition, checked again under the lock so a save that has
     // just landed isn't lost.
     private boolean deleteIf(File f, Predicate<Map<String, Object>> condition) {
-        synchronized (FileStore.LOCK) {
+        synchronized (FileStore.lockFor(f)) {
             final Map<String, Object> current;
             try {
                 current = FileStore.readRaw(f);
@@ -604,17 +624,22 @@ public class Main extends JavaPlugin implements Listener {
                 return;
             }
             hasess = true;
-            mpl.scheduling().asyncScheduler().run(() -> {
+            // Essentials isn't thread-safe, so this stays on the main thread, a few players per tick.
+            final int[] cleaned = {0};
+            mpl.scheduling().globalRegionalScheduler().runAtFixedRate(task -> {
                 try {
-                    final int cleaned = EssentialsHook.reset(essentialscleanup, this);
-                    if (cleaned > 0) {
-                        getLogger().info("Removed the Essentials data of " + cleaned + " players whose puuids file had expired.");
-                    }
+                    cleaned[0] += EssentialsHook.reset(essentialscleanup, this, ESSENTIALS_RESETS_PER_TICK);
                 } catch (Throwable err) {
                     essentialscleanup.clear();
                     getLogger().warning("Unable to clean up Essentials data: " + err);
                 }
-            });
+                if (essentialscleanup.isEmpty()) {
+                    task.cancel();
+                    if (cleaned[0] > 0) {
+                        getLogger().info("Removed the Essentials data of " + cleaned[0] + " players whose puuids file had expired.");
+                    }
+                }
+            }, 1L, 1L);
         });
     }
 
@@ -1021,8 +1046,37 @@ public class Main extends JavaPlugin implements Listener {
         }
 
         final long start = debugStart();
-        final int id = Timer.queueSet(plname, uuid, "PUUIDS_SET_AS_ALL_NULL", null);
+        final int id = Timer.queueClear(plname, uuid);
         debugTook("SET queue of all " + plname + " data for " + uuid + " (task " + id + ")", start);
+        return id;
+    }
+
+    /** Several writes saved together, in order. Returns the id of the last, or 0 if any was refused. */
+    public int setAll(Plugin pl, String uuid, Map<String, Object> writes) {
+        final String plname = pluginKey(pl);
+        if (!isRegistered(pl)) {
+            debug("Not allowing " + plname + " to access data. They didn't connect properly.");
+            return 0;
+        }
+
+        final long start = debugStart();
+        final int id = Timer.queueGroup(plname, uuid, writes);
+        debugTook("SET queue of " + writes.size() + " paths for " + uuid + " (task " + id + ")", start);
+        return id;
+    }
+
+    /** Adds to or removes from a String or int list, against the list as it is when saved. */
+    public int editList(Plugin pl, String uuid, String loc, Object element, boolean add, boolean ints) {
+        final String plname = pluginKey(pl);
+        if (!isRegistered(pl)) {
+            debug("Not allowing " + plname + " to access data. They didn't connect properly.");
+            return 0;
+        }
+
+        final long start = debugStart();
+        final int id = Timer.queueListEdit(plname, uuid, loc, element, add, ints);
+        debugTook("SET queue of a list " + (add ? "add" : "removal") + " at " + loc + " for " + uuid
+                + " (task " + id + ")", start);
         return id;
     }
 
@@ -1291,24 +1345,23 @@ public class Main extends JavaPlugin implements Listener {
             Cooldowns.justJoined(uuid);
             updateFile(joining, false);
 
-            if (updatecheck) {
-                if (joining.hasPermission("puuids.admin") || joining.isOp()) {
-                    if (Updater.outdated) {
-                        try {
-                            Msgs.sendPrefix(joining, "&c&lOutdated Plugin! &7Running v" + getDescription().getVersion() +
-                                    " while the latest is &f&l" + Updater.posted_version);
-                            pop(joining);
-                        } catch (Exception err) {
-                            debug("Error on update notif. on join: " + err);
-                        }
+            // Messages and sounds go through the player's own scheduler, which owns them on Folia.
+            mpl.scheduling().entitySpecificScheduler(joining).run(() -> {
+                if (updatecheck && Updater.outdated && (joining.hasPermission("puuids.admin") || joining.isOp())) {
+                    try {
+                        Msgs.sendPrefix(joining, "&c&lOutdated Plugin! &7Running v" + getDescription().getVersion() +
+                                " while the latest is &f&l" + Updater.posted_version);
+                        pop(joining);
+                    } catch (Exception err) {
+                        debug("Error on update notif. on join: " + err);
                     }
                 }
-            }
 
-            if (joining.getUniqueId().toString().equals("6191ff85-e092-4e9a-94bd-63df409c2079")) {
-                Msgs.send(joining, "&7This server is running &fPUUIDs &6v" + getDescription().getVersion() +
-                        " &7for " + getMCVersion());
-            }
+                if (joining.getUniqueId().toString().equals("6191ff85-e092-4e9a-94bd-63df409c2079")) {
+                    Msgs.send(joining, "&7This server is running &fPUUIDs &6v" + getDescription().getVersion() +
+                            " &7for " + getMCVersion());
+                }
+            }, null);
         });
     }
 
@@ -1624,7 +1677,7 @@ public class Main extends JavaPlugin implements Listener {
                                         continue;
                                     }
 
-                                    synchronized (FileStore.LOCK) {
+                                    synchronized (FileStore.lockFor(f)) {
                                         final FileConfiguration setcache;
                                         try {
                                             // Not loadConfiguration: it returns an empty config for an unreadable file, and saving that would wipe it.
@@ -1741,7 +1794,7 @@ public class Main extends JavaPlugin implements Listener {
                                         continue;
                                     }
 
-                                    synchronized (FileStore.LOCK) {
+                                    synchronized (FileStore.lockFor(f)) {
                                         final FileConfiguration setcache;
                                         try {
                                             // Not loadConfiguration: it returns an empty config for an unreadable file, and saving that would wipe it.

@@ -58,6 +58,8 @@ public final class MySQLStorage {
     private final Set<String> badrowwarned = ConcurrentHashMap.newKeySet();
     // Plugin name -> its data table, as registered in the database. Keeps every plugin on its own table.
     private final Map<String, String> tablenames = new ConcurrentHashMap<>();
+    // Table names this server made up -> the table another server had already registered for that plugin.
+    private final Map<String, String> moved = new ConcurrentHashMap<>();
 
     private final AtomicLong written = new AtomicLong();
     private final AtomicLong dropped = new AtomicLong();
@@ -156,25 +158,34 @@ public final class MySQLStorage {
         final ScheduledExecutorService service = worker;
         worker = null;
 
+        boolean stopped = true;
         if (service != null) {
             service.shutdown();
             try {
                 if (!service.awaitTermination(5, TimeUnit.SECONDS)) {
                     service.shutdownNow();
+                    stopped = service.awaitTermination(5, TimeUnit.SECONDS);
                 }
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 service.shutdownNow();
+                stopped = false;
             }
         }
 
         final int leftover = queue.size();
-        if (leftover > 0 && connected) {
+        if (!stopped) {
+            // Flushing here too would send changes alongside the worker's, possibly out of order.
+            if (leftover > 0) {
+                plugin.getLogger().warning("The MySQL worker didn't stop in time; " + leftover + " queued changes"
+                        + " weren't sent. Run /puuids mysql export once MySQL is healthy.");
+            }
+        } else if (leftover > 0 && connected) {
             plugin.getLogger().info("Sending " + leftover + " leftover changes to MySQL...");
         }
 
         retryafter = 0; // Don't let an earlier backoff skip the last flush.
-        for (int attempt = 0; attempt < 200 && !queue.isEmpty(); attempt++) {
+        for (int attempt = 0; stopped && attempt < 200 && !queue.isEmpty(); attempt++) {
             final int before = queue.size();
             flushQuietly();
             if (queue.size() >= before) {
@@ -395,15 +406,15 @@ public final class MySQLStorage {
             return;
         }
 
-        final List<Op> ready = reduce(batch);
+        final List<Op> ready = reduce(retarget(batch));
 
         try {
-            withConnection(connection -> {
-                ensureTables(connection, ready);
-                apply(connection, ready);
-                return null;
+            final int sent = withConnection(connection -> {
+                final List<Op> ops = ensureTables(connection, ready);
+                apply(connection, ops);
+                return ops.size();
             });
-            written.addAndGet(ready.size());
+            written.addAndGet(sent);
             retryafter = 0;
             lasterror = null;
         } catch (SQLException err) {
@@ -433,8 +444,7 @@ public final class MySQLStorage {
                 for (Op op : ready) {
                     try {
                         // Per change, so a table that can't be created only costs its own changes.
-                        final List<Op> one = Collections.singletonList(op);
-                        ensureTables(connection, one);
+                        final List<Op> one = ensureTables(connection, retarget(Collections.singletonList(op)));
                         apply(connection, one);
                         written.incrementAndGet();
                     } catch (SQLException bad) {
@@ -478,7 +488,21 @@ public final class MySQLStorage {
         return false;
     }
 
-    private void ensureTables(Connection connection, List<Op> batch) throws SQLException {
+    // Ops made before a plugin's table turned out to be registered elsewhere go to the registered one.
+    private List<Op> retarget(List<Op> ops) {
+        if (moved.isEmpty()) {
+            return ops;
+        }
+        final List<Op> out = new ArrayList<>(ops.size());
+        for (Op op : ops) {
+            final String to = moved.get(op.table);
+            out.add(to == null || op.plugin == null ? op : op.withTable(to));
+        }
+        return out;
+    }
+
+    /** Creates any missing tables, and returns the batch with every op pointed at its registered table. */
+    private List<Op> ensureTables(Connection connection, List<Op> batch) throws SQLException {
         final Map<String, String> missing = new LinkedHashMap<>();
         for (Op op : batch) {
             if (op.plugin != null && !ensured.contains(op.table)) {
@@ -487,8 +511,10 @@ public final class MySQLStorage {
         }
 
         if (missing.isEmpty()) {
-            return;
+            return batch;
         }
+
+        boolean redirected = false;
 
         for (Map.Entry<String, String> entry : missing.entrySet()) {
             final String table = entry.getKey();
@@ -510,12 +536,20 @@ public final class MySQLStorage {
             if (registered != null && !registered.equals(table)) {
                 // Use the registered table from now on, so imports find everything.
                 tablenames.put(pluginname, registered);
+                moved.put(table, registered);
+                redirected = true;
                 plugin.getLogger().warning(pluginname + "'s MySQL data is registered under " + registered
                         + ", not " + table + "; new changes will go there.");
             }
             ensured.add(table);
             plugin.debug("MySQL table " + table + " is ready for " + pluginname + ".");
         }
+
+        if (!redirected) {
+            return batch;
+        }
+        // Also makes sure the registered tables exist.
+        return ensureTables(connection, reduce(retarget(batch)));
     }
 
     private String registeredTable(Connection connection, String pluginname) throws SQLException {
@@ -798,13 +832,13 @@ public final class MySQLStorage {
         if (batch.isEmpty()) {
             return;
         }
-        final List<Op> ready = reduce(batch);
-        withConnection(connection -> {
-            ensureTables(connection, ready);
-            apply(connection, ready);
-            return null;
+        final List<Op> ready = reduce(retarget(batch));
+        final int sent = withConnection(connection -> {
+            final List<Op> ops = ensureTables(connection, ready);
+            apply(connection, ops);
+            return ops.size();
         });
-        written.addAndGet(ready.size());
+        written.addAndGet(sent);
     }
 
     // Import ------------------------------------------------------------------------------
@@ -1022,7 +1056,7 @@ public final class MySQLStorage {
             return false;
         }
         final File file = new File(new File(plugin.getDataFolder(), "Data"), row.uuid + ".yml");
-        synchronized (FileStore.LOCK) {
+        synchronized (FileStore.lockFor(file)) {
             return applyLocked(row, values, overwritecore, file);
         }
     }
@@ -1036,8 +1070,9 @@ public final class MySQLStorage {
             return false;
         }
 
-        // Whichever copy was saved last wins, plugin values included. An import always overwrites.
-        final boolean newer = overwritecore || row.laston >= data.getLong("Last-On");
+        // Whichever copy was saved last wins, plugin values included; on a tie the local file does, since plugin
+        // writes don't move Last-On and may not have reached MySQL. An import always overwrites.
+        final boolean newer = overwritecore || row.laston > data.getLong("Last-On");
         final long localtime = data.getLong("Time-Played");
         if (!newer && row.timeplayed <= localtime) {
             return false;
@@ -1048,7 +1083,7 @@ public final class MySQLStorage {
             if (row.username != null) {
                 data.set("Username", row.username);
             }
-            if (row.ip != null) {
+            if (row.ip != null && plugin.storeIPs()) {
                 data.set("IP", row.ip);
             }
             data.set("Last-On", row.laston);

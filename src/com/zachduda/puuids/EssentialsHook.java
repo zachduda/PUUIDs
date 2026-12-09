@@ -14,12 +14,12 @@ final class EssentialsHook {
     }
 
     /**
-     * Resets the Essentials data of each queued player. Banned players are skipped because
-     * their data file is what keeps them banned.
+     * Resets the Essentials data of up to {@code limit} queued players. Banned players are skipped
+     * because their data file is what keeps them banned. Call on the main thread.
      *
      * @return how many players were reset.
      */
-    static int reset(Queue<String> uuids, Main plugin) {
+    static int reset(Queue<String> uuids, Main plugin, int limit) {
         final Essentials ess = (Essentials) Bukkit.getPluginManager().getPlugin("Essentials");
         if (ess == null) {
             uuids.clear();
@@ -28,7 +28,7 @@ final class EssentialsHook {
 
         int cleaned = 0;
         String id;
-        while ((id = uuids.poll()) != null) {
+        for (int taken = 0; taken < limit && (id = uuids.poll()) != null; taken++) {
             try {
                 final User user = ess.getUser(UUID.fromString(id));
                 if (user == null || user.getBase().isBanned()) {

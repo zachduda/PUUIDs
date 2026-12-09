@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### New
+- `TimerFailed` event: fired for a queued write that will never be saved, with the task id and a reason.
+- `addToStringList`, `addToIntList`, `removeFromStringList` and `removeFromIntList` now apply to the list as it is when saved, so several calls in a row all take effect.
+
+### Fixes
+- One bad write (a null map key, or a path like `a..b`) no longer loses the player's whole batch. Such values are refused when queued, and any write that still fails is dropped alone.
+- A write to the path `PUUIDS_SET_AS_ALL_NULL` no longer wipes all of that plugin's data.
+- Sync-On-Join no longer replaces local plugin values with MySQL's when both copies have the same `Last-On`. It also respects `Settings.Store-IPs`.
+- Player files are flushed to disk before replacing the old ones, so a power loss can't leave an empty file.
+- Shutdown keeps changes in order when a save run is slow, and MySQL's last flush no longer runs alongside a worker that hasn't stopped.
+- `setLocation` is saved as one write, so a file never holds half a location.
+- Changes queued before MySQL redirected a plugin to its registered table now go to that table.
+- Essentials clean-up and the one-time play time sync now run on the main thread.
+- The update notice on join goes through the player's scheduler, for Folia.
+- Getters return their default instead of throwing when the plugin or path is null.
+- `ConfigurationSerializable` values are copied when queued, so later changes by the caller aren't saved by accident.
+
+### Changed
+- Writes to different player files no longer wait on each other.
+
 ## 5.0.0
 
 ### Before you upgrade

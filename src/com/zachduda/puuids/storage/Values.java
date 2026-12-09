@@ -3,6 +3,7 @@ package com.zachduda.puuids.storage;
 import org.bukkit.Location;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.serialization.ConfigurationSerializable;
+import org.bukkit.configuration.serialization.ConfigurationSerialization;
 import org.bukkit.inventory.ItemStack;
 
 import java.lang.reflect.Array;
@@ -73,8 +74,8 @@ public final class Values {
         if (value instanceof Location location) {
             return location.clone();
         }
-        if (value instanceof ConfigurationSerializable) {
-            return value;
+        if (value instanceof ConfigurationSerializable serializable) {
+            return copy(serializable);
         }
         if (value instanceof ConfigurationSection section) {
             return map(section.getValues(false), depth);
@@ -113,6 +114,30 @@ public final class Values {
                 + "boolean, list, map or ConfigurationSerializable (such as an ItemStack) instead");
     }
 
+    /**
+     * Whether {@code path} can be used as a save path: not empty, and no empty part between dots, which
+     * Bukkit refuses when it creates the sections along the way.
+     */
+    public static boolean validPath(String path) {
+        return path != null && !path.isEmpty() && !path.startsWith(".") && !path.endsWith(".")
+                && !path.contains("..");
+    }
+
+    // Round-tripped through its serialized form, so the caller keeps no handle on what is saved.
+    private static Object copy(ConfigurationSerializable value) {
+        try {
+            final Map<String, Object> data = new LinkedHashMap<>(value.serialize());
+            data.put(ConfigurationSerialization.SERIALIZED_TYPE_KEY, ConfigurationSerialization.getAlias(value.getClass()));
+            if (ConfigurationSerialization.getClassByAlias((String) data.get(ConfigurationSerialization.SERIALIZED_TYPE_KEY)) == null) {
+                return value;
+            }
+            final ConfigurationSerializable copied = ConfigurationSerialization.deserializeObject(data);
+            return copied != null ? copied : value;
+        } catch (RuntimeException uncopyable) {
+            return value;
+        }
+    }
+
     private static Object number(Number number) {
         if (number instanceof Integer || number instanceof Long || number instanceof Double
                 || number instanceof Float || number instanceof Short || number instanceof Byte
@@ -132,17 +157,26 @@ public final class Values {
         return out;
     }
 
+    // Keys become section names, so a dot in one nests it one level deeper.
     private static Object key(Object key) {
-        if (key == null || key instanceof String || key instanceof Number || key instanceof Boolean) {
+        if (key == null) {
+            throw new IllegalArgumentException("a map key is null");
+        }
+        if (key instanceof Number || key instanceof Boolean) {
             return key;
         }
-        if (key instanceof UUID || key instanceof CharSequence || key instanceof Character) {
-            return key.toString();
-        }
+        final String text;
         if (key instanceof Enum<?> constant) {
-            return constant.name();
+            text = constant.name();
+        } else if (key instanceof CharSequence || key instanceof UUID || key instanceof Character) {
+            text = key.toString();
+        } else {
+            throw new IllegalArgumentException("a map key of type " + key.getClass().getName()
+                    + " can't be saved. Use String keys instead");
         }
-        throw new IllegalArgumentException("a map key of type " + key.getClass().getName()
-                + " can't be saved. Use String keys instead");
+        if (!validPath(text)) {
+            throw new IllegalArgumentException("the map key '" + text + "' is empty, or has an empty part between dots");
+        }
+        return text;
     }
 }

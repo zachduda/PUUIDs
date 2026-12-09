@@ -10,8 +10,10 @@ import org.bukkit.plugin.Plugin;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -180,6 +182,9 @@ public class PUUIDS {
      * @return The value, or null if nothing is saved there.
      */
     public static String getString(Plugin pl, String uuid, String location) {
+        if (pl == null || location == null) {
+            return null;
+        }
         String plname = pl.getName();
 
         FileConfiguration setcache = plugin.readFile(uuid);
@@ -197,6 +202,9 @@ public class PUUIDS {
      * @return The value, or false if nothing is saved there.
      */
     public static boolean getBoolean(Plugin pl, String uuid, String location) {
+        if (pl == null || location == null) {
+            return false;
+        }
         String plname = pl.getName();
 
         FileConfiguration setcache = plugin.readFile(uuid);
@@ -215,6 +223,9 @@ public class PUUIDS {
      * @return The usernames (not UUIDs) of the matching players. Empty if your plugin isn't connected.
      */
     public static ArrayList<String> getAllWithBoolean(Plugin pl, String location, boolean quickmode) {
+        if (pl == null || location == null) {
+            return new ArrayList<>();
+        }
         String plname = pl.getName();
         File cache = new File(plugin.getDataFolder(), File.separator + "Data");
 
@@ -246,6 +257,9 @@ public class PUUIDS {
      * @return The usernames (not UUIDs) of the matching players. Empty if your plugin isn't connected.
      */
     public static ArrayList<String> getAllWithoutBoolean(Plugin pl, String location, boolean quickmode) {
+        if (pl == null || location == null) {
+            return new ArrayList<>();
+        }
         String plname = pl.getName();
         File cache = new File(plugin.getDataFolder(), File.separator + "Data");
 
@@ -276,6 +290,9 @@ public class PUUIDS {
      * @return The value, or 0 if nothing is saved there.
      */
     public static int getInt(Plugin pl, String uuid, String location) {
+        if (pl == null || location == null) {
+            return 0;
+        }
         String plname = pl.getName();
 
         FileConfiguration setcache = plugin.readFile(uuid);
@@ -293,6 +310,9 @@ public class PUUIDS {
      * @return The value, or 0.0 if nothing is saved there.
      */
     public static double getDouble(Plugin pl, String uuid, String location) {
+        if (pl == null || location == null) {
+            return 0;
+        }
         String plname = pl.getName();
 
         FileConfiguration setcache = plugin.readFile(uuid);
@@ -310,6 +330,9 @@ public class PUUIDS {
      * @return The value, or 0 if nothing is saved there.
      */
     public static long getLong(Plugin pl, String uuid, String location) {
+        if (pl == null || location == null) {
+            return 0;
+        }
         String plname = pl.getName();
 
         FileConfiguration setcache = plugin.readFile(uuid);
@@ -327,6 +350,9 @@ public class PUUIDS {
      * @return A copy of the list, including any lists or maps inside it, or null if no list is saved there.
      */
     public static List<?> getNCList(Plugin pl, String uuid, String location) {
+        if (pl == null || location == null) {
+            return null;
+        }
         String plname = pl.getName();
 
         wasGet();
@@ -344,6 +370,9 @@ public class PUUIDS {
      * @return A new, modifiable list. Empty if nothing is saved there.
      */
     public static List<Integer> getIntList(Plugin pl, String uuid, String location) {
+        if (pl == null || location == null) {
+            return new ArrayList<>();
+        }
         String plname = pl.getName();
 
         FileConfiguration setcache = plugin.readFile(uuid);
@@ -361,6 +390,9 @@ public class PUUIDS {
      * @return The item, or null if nothing is saved there.
      */
     public static ItemStack getItemStack(Plugin pl, String uuid, String location) {
+        if (pl == null || location == null) {
+            return null;
+        }
         String plname = pl.getName();
 
         FileConfiguration setcache = plugin.readFile(uuid);
@@ -379,6 +411,9 @@ public class PUUIDS {
      * @return A new, modifiable list. Empty if nothing is saved there.
      */
     public static List<String> getStringList(Plugin pl, String uuid, String location) {
+        if (pl == null || location == null) {
+            return new ArrayList<>();
+        }
         String plname = pl.getName();
 
         FileConfiguration setcache = plugin.readFile(uuid);
@@ -476,15 +511,17 @@ public class PUUIDS {
             return 0;
         }
 
-        plugin.set(pl, uuid, location + ".X", input.getX());
-        plugin.set(pl, uuid, location + ".Y", input.getY());
-        plugin.set(pl, uuid, location + ".Z", input.getZ());
-        plugin.set(pl, uuid, location + ".Pitch", input.getPitch());
+        // Queued as one, so the file never holds half a location.
+        final Map<String, Object> parts = new LinkedHashMap<>();
+        parts.put(location + ".X", input.getX());
+        parts.put(location + ".Y", input.getY());
+        parts.put(location + ".Z", input.getZ());
+        parts.put(location + ".Pitch", input.getPitch());
         if (withworld) {
-            plugin.set(pl, uuid, location + ".World", input.getWorld().getName());
+            parts.put(location + ".World", input.getWorld().getName());
         }
-
-        return plugin.set(pl, uuid, location + ".Yaw", input.getYaw());
+        parts.put(location + ".Yaw", input.getYaw());
+        return plugin.setAll(pl, uuid, parts);
     }
 
     /**
@@ -656,9 +693,8 @@ public class PUUIDS {
     /**
      * Add a string to an existing list.
      * <p>
-     * The list is read from disk and the whole updated list is queued, so a second call for the same list
-     * before the first has been saved overwrites it. To make several changes, build the list yourself and
-     * call {@link #set} once.
+     * The change is applied to the list as it is when the file is saved, so several calls in a row all
+     * take effect, in order, even before the first has been saved.
      *
      * @param pl       Your plugin (usually "this"). Must be authenticated via PUUIDS.connect(this);
      * @param uuid     The UUID of the player as a String.
@@ -671,16 +707,14 @@ public class PUUIDS {
             return 0;
         }
 
-        List<String> input = getStringList(pl, uuid, location);
-        input.add(add);
-        return plugin.set(pl, uuid, location, input);
+        return plugin.editList(pl, uuid, location, add, true, false);
     }
 
     /**
      * Add a int to an existing int list.
      * <p>
-     * The list is read from disk and the whole updated list is queued, so a second call for the same list
-     * before the first has been saved overwrites it.
+     * The change is applied to the list as it is when the file is saved, so several calls in a row all
+     * take effect, in order, even before the first has been saved.
      *
      * @param pl       Your plugin (usually "this"). Must be authenticated via PUUIDS.connect(this);
      * @param uuid     The UUID of the player as a String.
@@ -692,16 +726,14 @@ public class PUUIDS {
         if (pl == null || uuid == null || location == null) {
             return 0;
         }
-        List<Integer> input = getIntList(pl, uuid, location);
-        input.add(add);
-        return plugin.set(pl, uuid, location, input);
+        return plugin.editList(pl, uuid, location, add, true, true);
     }
 
     /**
      * Remove a string from an existing list. Only the first matching entry is removed.
      * <p>
-     * The list is read from disk and the whole updated list is queued, so a second call for the same list
-     * before the first has been saved overwrites it.
+     * The change is applied to the list as it is when the file is saved, so several calls in a row all
+     * take effect, in order, even before the first has been saved.
      *
      * @param pl       Your plugin (usually "this"). Must be authenticated via PUUIDS.connect(this);
      * @param uuid     The UUID of the player as a String.
@@ -713,16 +745,14 @@ public class PUUIDS {
         if (pl == null || uuid == null || location == null) {
             return 0;
         }
-        List<String> input = getStringList(pl, uuid, location);
-        input.remove(add);
-        return plugin.set(pl, uuid, location, input);
+        return plugin.editList(pl, uuid, location, add, false, false);
     }
 
     /**
      * Remove an int from an existing int list. Only the first matching entry is removed.
      * <p>
-     * The list is read from disk and the whole updated list is queued, so a second call for the same list
-     * before the first has been saved overwrites it.
+     * The change is applied to the list as it is when the file is saved, so several calls in a row all
+     * take effect, in order, even before the first has been saved.
      *
      * @param pl       Your plugin (usually "this"). Must be authenticated via PUUIDS.connect(this);
      * @param uuid     The UUID of the player as a String.
@@ -735,9 +765,7 @@ public class PUUIDS {
             return 0;
         }
 
-        List<Integer> input = getIntList(pl, uuid, location);
-        input.remove(Integer.valueOf(add));
-        return plugin.set(pl, uuid, location, input);
+        return plugin.editList(pl, uuid, location, add, false, true);
     }
 
     /**
@@ -745,7 +773,8 @@ public class PUUIDS {
      * <p>
      * The write is queued and saved off the main thread shortly afterwards, so this is cheap to call from
      * any thread. Until it is saved, the getters still return the old value. A {@link TimerSaved} event
-     * carrying the returned task id is fired once it is on disk.
+     * carrying the returned task id is fired once it is on disk, or a {@link TimerFailed} event if it
+     * never will be.
      *
      * @param pl       Your plugin (usually "this"). Must be authenticated via PUUIDS.connect(this);
      * @param uuid     The UUID of the player as a String.
@@ -753,6 +782,9 @@ public class PUUIDS {
      * @param input    The value to save: a String, number, boolean, list, map, or ConfigurationSerializable such
      *                 as an ItemStack. UUIDs and enums are saved as their String form. Anything else is
      *                 rejected with a console warning, since Bukkit can't read it back. Null removes the value.
+     *                 A map is saved as a section, and a dot in one of its keys nests that key a level
+     *                 deeper, as in a path: {@code {"a.b": 1}} reads back as {@code {a: {b: 1}}}. Null keys,
+     *                 and keys or paths that are empty or have an empty part between dots, are rejected.
      * @return The task id of the queued write, or 0 if it was rejected (for example, because your plugin
      *         isn't connected, or the value can't be saved).
      */

@@ -1,6 +1,7 @@
 package com.zachduda.puuids;
 
 import com.zachduda.puuids.api.OnNewFile;
+import com.zachduda.puuids.api.TimerFailed;
 import com.zachduda.puuids.api.TimerSaved;
 import com.zachduda.puuids.storage.FileStore;
 import com.zachduda.puuids.storage.MySQLStorage;
@@ -61,8 +62,12 @@ public class Timer {
     private static final ConcurrentHashMap<UUID, Long> checkpoints = new ConcurrentHashMap<>();
     private static volatile long checkpointnanos = TimeUnit.SECONDS.toNanos(300);
 
-    // Batches that couldn't be saved, by UUID. Only touched while holding the writing lock.
+    // Batches that couldn't be saved, by UUID.
     private static final Map<String, Batch> retries = new ConcurrentHashMap<>();
+    // Batches a run has taken but not finished, by UUID.
+    private static final Map<String, Batch> inflight = new ConcurrentHashMap<>();
+    // Held to take work from the queues, or change retries and inflight, so shutdown and a run never interleave.
+    private static final Object queuelock = new Object();
     private static final long FIRST_BACKOFF_NANOS = TimeUnit.MILLISECONDS.toNanos(500);
     private static final long MAX_BACKOFF_NANOS = TimeUnit.SECONDS.toNanos(30);
     private static final long WARN_EVERY_NANOS = TimeUnit.MINUTES.toNanos(5);
@@ -95,21 +100,12 @@ public class Timer {
 
     /**
      * Groups the next batch of work per player file, so each file is loaded and saved once. Player
-     * updates, plugin writes and puuids' own fixes all count toward {@code filelimit}.
+     * updates, plugin writes and puuids' own fixes all count toward {@code filelimit}. Hold queuelock.
      *
      * @param everything true at shutdown: no limit, and retries are due whatever their backoff.
      */
     private static Map<String, Batch> collect(int filelimit, long now, boolean everything) {
-        final Map<String, Batch> work = new LinkedHashMap<>();
-
-        // Retries go first so newer changes land on top.
-        for (Iterator<Map.Entry<String, Batch>> it = retries.entrySet().iterator(); it.hasNext(); ) {
-            final Map.Entry<String, Batch> failed = it.next();
-            if (everything || failed.getValue().nextattempt - now <= 0) {
-                work.put(failed.getKey(), failed.getValue());
-                it.remove();
-            }
-        }
+        final Map<String, Batch> work = collectRetries(now, everything);
 
         final boolean unlimited = everything || filelimit == Integer.MAX_VALUE;
 
@@ -132,8 +128,16 @@ public class Timer {
                 break;
             }
             rawsize.decrementAndGet();
-            target(work, data.getUUID()).addSet(data);
-            taken++;
+            final Batch batch = target(work, data.getUUID());
+            if (data.getData() instanceof Group group) {
+                for (Quartet<String, String, String, Object, Integer> item : group.items()) {
+                    batch.addSet(item);
+                }
+                taken += group.items().size();
+            } else {
+                batch.addSet(data);
+                taken++;
+            }
         }
 
         FileFix fix;
@@ -145,6 +149,19 @@ public class Timer {
             target(work, polled.uuid).fixes.add(polled.change);
         }
 
+        return work;
+    }
+
+    // Retries go first so newer changes land on top.
+    private static Map<String, Batch> collectRetries(long now, boolean everything) {
+        final Map<String, Batch> work = new LinkedHashMap<>();
+        for (Iterator<Map.Entry<String, Batch>> it = retries.entrySet().iterator(); it.hasNext(); ) {
+            final Map.Entry<String, Batch> failed = it.next();
+            if (everything || failed.getValue().nextattempt - now <= 0) {
+                work.put(failed.getKey(), failed.getValue());
+                it.remove();
+            }
+        }
         return work;
     }
 
@@ -188,14 +205,27 @@ public class Timer {
 
             do {
                 final long batchstart = System.nanoTime();
-                final Map<String, Batch> work = collect(sizelimit, batchstart, false);
+                final Map<String, Batch> work;
+                synchronized (queuelock) {
+                    if (stopping) {
+                        break;
+                    }
+                    work = collect(sizelimit, batchstart, false);
+                    inflight.putAll(work);
+                }
                 if (work.isEmpty()) {
                     break;
                 }
+                int files = 0;
                 for (Map.Entry<String, Batch> entry : work.entrySet()) {
+                    if (stopping) {
+                        // The rest stay in inflight, and shutdown saves them before anything newer.
+                        break;
+                    }
                     save(entry.getKey(), entry.getValue(), true);
+                    files++;
                 }
-                warnIfSlow(work.size(), System.nanoTime() - batchstart);
+                warnIfSlow(files, System.nanoTime() - batchstart);
             } while (!stopping && !plugin.isSavingPaused()
                     && System.nanoTime() - start < budget && hasWork(System.nanoTime()));
 
@@ -229,16 +259,13 @@ public class Timer {
 
     private static void save(String uuid, Batch batch, boolean events) {
         final long timed = plugin.debugStart();
+        boolean saved;
         try {
-            final boolean saved = writeBatch(uuid, batch, events);
+            saved = writeBatch(uuid, batch, events);
             plugin.debugTook("SET save of " + batch.changes() + " queued changes to " + uuid + ".yml", timed);
-            if (saved) {
-                if (batch.failing) {
-                    plugin.getLogger().info("Saved puuids file " + uuid + ".yml after " + batch.attempts
-                            + " failed attempts. Nothing was lost.");
-                }
-            } else {
-                retryLater(uuid, batch, System.nanoTime());
+            if (saved && batch.failing) {
+                plugin.getLogger().info("Saved puuids file " + uuid + ".yml after " + batch.attempts
+                        + " failed attempts. Nothing was lost.");
             }
         } catch (Throwable err) {
             // One bad value must not take every other player's batch down with it.
@@ -247,27 +274,44 @@ public class Timer {
             if (plugin.debug) {
                 err.printStackTrace();
             }
+            failAll(uuid, batch, err.toString(), events);
+            saved = true;
+        }
+
+        fireRejected(uuid, batch, events);
+
+        boolean lost = false;
+        synchronized (queuelock) {
+            inflight.remove(uuid, batch);
+            if (!saved) {
+                lost = !retryLater(uuid, batch, System.nanoTime());
+            }
+        }
+        if (lost) {
+            failAll(uuid, batch, batch.error, events);
         }
     }
 
     /**
      * Keeps a failed file's changes for later runs instead of losing them. Read and write errors
      * (a full disk, a locked file) are retried for as long as the server runs, with a growing gap
-     * between attempts; anything else is given up on.
+     * between attempts; anything else is given up on. Hold queuelock.
+     *
+     * @return false if the batch was given up on.
      */
-    private static void retryLater(String uuid, Batch batch, long now) {
+    private static boolean retryLater(String uuid, Batch batch, long now) {
         if (batch.retrynow) {
             // The values that broke the save were dropped; try the rest straight away.
             batch.retrynow = false;
             batch.nextattempt = now;
             retries.put(uuid, batch);
-            return;
+            return true;
         }
 
         if (!batch.retryable) {
             plugin.getLogger().severe("Unable to save puuids file " + uuid + ".yml (" + batch.error + "). "
                     + batch.changes() + " queued changes were lost.");
-            return;
+            return false;
         }
 
         batch.attempts++;
@@ -287,6 +331,40 @@ public class Timer {
         final long backoff = Math.min(MAX_BACKOFF_NANOS, FIRST_BACKOFF_NANOS << Math.min(batch.attempts - 1, 6));
         batch.nextattempt = now + backoff;
         retries.put(uuid, batch);
+        return true;
+    }
+
+    // TimerFailed for every write in a batch that won't be saved.
+    private static void failAll(String uuid, Batch batch, String reason, boolean events) {
+        if (!events) {
+            return;
+        }
+        for (Write write : batch.sets.values()) {
+            fireFailed(uuid, write, reason);
+        }
+    }
+
+    // TimerFailed for the writes dropped from a batch whose other changes went ahead.
+    private static void fireRejected(String uuid, Batch batch, boolean events) {
+        if (batch.rejected.isEmpty()) {
+            return;
+        }
+        if (events) {
+            for (Map.Entry<Write, String> dropped : batch.rejected.entrySet()) {
+                fireFailed(uuid, dropped.getKey(), dropped.getValue());
+            }
+        }
+        batch.rejected.clear();
+    }
+
+    private static void fireFailed(String uuid, Write write, String reason) {
+        for (int id : write.ids) {
+            try {
+                Bukkit.getPluginManager().callEvent(new TimerFailed(write.data.getPlugin(), uuid, id, reason));
+            } catch (RuntimeException err) {
+                plugin.debug("Unable to send TimerFailed for task " + id + ": " + err);
+            }
+        }
     }
 
     /** @return false if the file couldn't be read or saved; the batch then says why and whether to retry. */
@@ -298,7 +376,7 @@ public class Timer {
         final boolean storeips = plugin.storeIPs();
         final PlayerUpdate update = batch.update;
 
-        synchronized (FileStore.LOCK) {
+        synchronized (FileStore.lockFor(f)) {
             try {
                 // Not loadConfiguration: it returns an empty config for an unreadable file, and saving that would wipe it.
                 setcache = FileStore.loadForUpdate(f, plugin.getLogger());
@@ -341,18 +419,19 @@ public class Timer {
                 }
             }
 
-            for (Write write : batch.sets.values()) {
-                final String plname = write.data.getPlugin();
-                final String path = write.data.getPath();
-
-                if (path.equals("PUUIDS_SET_AS_ALL_NULL")) {
-                    setcache.set("Plugins." + plname, null);
-                } else if (write.data.getData() instanceof Map<?, ?> map) {
-                    // As a section, the way the file reads it back, so a later write inside it merges the same
-                    // way whether or not the file was saved in between.
-                    setcache.createSection("Plugins." + plname + "." + path, map);
-                } else {
-                    setcache.set("Plugins." + plname + "." + path, write.data.getData());
+            for (Iterator<Write> it = batch.sets.values().iterator(); it.hasNext(); ) {
+                final Write write = it.next();
+                final String full = fullPath(write);
+                final Object before = setcache.get(full);
+                try {
+                    apply(setcache, write, full);
+                } catch (RuntimeException err) {
+                    // Only this write is dropped; the player's other changes still go ahead.
+                    setcache.set(full, before);
+                    it.remove();
+                    batch.rejected.put(write, err.toString());
+                    plugin.getLogger().warning("Dropped " + write.data.getPlugin() + "'s write to '" + write.data.getPath()
+                            + "' for " + uuid + ": " + err);
                 }
             }
 
@@ -409,16 +488,49 @@ public class Timer {
         return true;
     }
 
+    private static String fullPath(Write write) {
+        final String path = write.data.getPath();
+        return path == null ? "Plugins." + write.data.getPlugin() : "Plugins." + write.data.getPlugin() + "." + path;
+    }
+
+    private static void apply(FileConfiguration setcache, Write write, String full) {
+        final Object data = write.data.getData();
+        if (write.data.getPath() == null || data == null) {
+            setcache.set(full, null);
+        } else if (data instanceof ListEdit edit) {
+            final List<Object> list = new ArrayList<>(edit.ints() ? setcache.getIntegerList(full) : setcache.getStringList(full));
+            if (edit.add()) {
+                list.add(edit.element());
+            } else {
+                list.remove(edit.element());
+            }
+            setcache.set(full, list);
+        } else if (data instanceof Map<?, ?> map) {
+            // As a section, the way the file reads it back, so a later write inside it merges the same
+            // way whether or not the file was saved in between.
+            setcache.createSection(full, map);
+        } else {
+            setcache.set(full, data);
+        }
+    }
+
+    // What a write puts in the file, for checking that it can be written as YAML.
+    private static Object payload(Write write) {
+        final Object data = write.data.getData();
+        return data instanceof ListEdit edit ? edit.element() : data;
+    }
+
     // Finds and removes the values that can't be saved, naming each one.
     private static int dropUnwritable(String uuid, Batch batch) {
         int dropped = 0;
         for (Iterator<Write> it = batch.sets.values().iterator(); it.hasNext(); ) {
             final Write write = it.next();
             try {
-                ValueCodec.encode(write.data.getData());
+                ValueCodec.encode(payload(write));
             } catch (RuntimeException unwritable) {
                 it.remove();
                 dropped++;
+                batch.rejected.put(write, "it can't be saved (" + unwritable + ")");
                 plugin.getLogger().warning("Dropped " + write.data.getPlugin() + "'s value at '" + write.data.getPath()
                         + "' for " + uuid + ": it can't be saved (" + unwritable + ").");
             }
@@ -442,7 +554,7 @@ public class Timer {
                 final String plname = write.data.getPlugin();
                 final String path = write.data.getPath();
 
-                if (path.equals("PUUIDS_SET_AS_ALL_NULL")) {
+                if (path == null) {
                     storage.mirrorClear(plname, uuid);
                 } else {
                     storage.mirrorSet(plname, uuid, path, at -> setcache.get("Plugins." + plname + "." + at));
@@ -545,16 +657,80 @@ public class Timer {
     }
 
     static int queueSet(String pl, String uuid, String location, Object value) {
-        // The UUID becomes a file name, so reject anything that could escape the Data folder.
-        if (!Main.validKey(uuid) || location == null) {
+        final String plname = pl.toUpperCase(Locale.ROOT);
+        final Object stored = prepare(plname, uuid, location, value);
+        if (stored == REFUSED) {
             return 0;
         }
+        final int thisid = taskid.getAndIncrement();
+        enqueue(new Quartet<>(uuid, plname, location, stored, thisid));
+        return thisid;
+    }
 
+    /** Removes everything this plugin saved for the player. */
+    static int queueClear(String pl, String uuid) {
+        if (!Main.validKey(uuid)) {
+            return 0;
+        }
+        final int thisid = taskid.getAndIncrement();
+        enqueue(new Quartet<>(uuid, pl.toUpperCase(Locale.ROOT), null, null, thisid));
+        return thisid;
+    }
+
+    /**
+     * Several writes that are always saved together, in this order, or not at all. Each gets its own task id.
+     *
+     * @return the id of the last write, or 0 if any of them was refused, in which case none is queued.
+     */
+    static int queueGroup(String pl, String uuid, Map<String, Object> writes) {
         final String plname = pl.toUpperCase(Locale.ROOT);
-        final Object stored;
+        final List<Quartet<String, String, String, Object, Integer>> items = new ArrayList<>(writes.size());
+        for (Map.Entry<String, Object> write : writes.entrySet()) {
+            final Object stored = prepare(plname, uuid, write.getKey(), write.getValue());
+            if (stored == REFUSED) {
+                return 0;
+            }
+            items.add(new Quartet<>(uuid, plname, write.getKey(), stored, 0));
+        }
+        if (items.isEmpty()) {
+            return 0;
+        }
+        int last = 0;
+        final List<Quartet<String, String, String, Object, Integer>> numbered = new ArrayList<>(items.size());
+        for (Quartet<String, String, String, Object, Integer> item : items) {
+            last = taskid.getAndIncrement();
+            numbered.add(new Quartet<>(uuid, plname, item.getPath(), item.getData(), last));
+        }
+        enqueue(new Quartet<>(uuid, plname, null, new Group(numbered), last));
+        return last;
+    }
+
+    /** Adds to or removes from the list at a path, applied to the list as it is when the file is saved. */
+    static int queueListEdit(String pl, String uuid, String location, Object element, boolean add, boolean ints) {
+        final String plname = pl.toUpperCase(Locale.ROOT);
+        final Object stored = prepare(plname, uuid, location, element);
+        if (stored == REFUSED) {
+            return 0;
+        }
+        final int thisid = taskid.getAndIncrement();
+        enqueue(new Quartet<>(uuid, plname, location, new ListEdit(add, stored, ints), thisid));
+        return thisid;
+    }
+
+    private static final Object REFUSED = new Object();
+
+    // A copy that is safe to save, or REFUSED (with a console warning).
+    private static Object prepare(String plname, String uuid, String location, Object value) {
+        // The UUID becomes a file name, so reject anything that could escape the Data folder.
+        if (!Main.validKey(uuid) || location == null) {
+            return REFUSED;
+        }
         try {
+            if (!Values.validPath(location)) {
+                throw new IllegalArgumentException("the path is empty, or has an empty part between dots");
+            }
             // Copied so later changes by the caller can't race the writer, and checked so the file stays readable.
-            stored = Values.normalize(value);
+            return Values.normalize(value);
         } catch (IllegalArgumentException unsafe) {
             final String what = plname + "." + location;
             if (rejected.size() < 500 && rejected.add(what)) {
@@ -563,13 +739,13 @@ public class Timer {
             } else {
                 plugin.debug("Refused another write from " + plname + " to '" + location + "': " + unsafe.getMessage());
             }
-            return 0;
+            return REFUSED;
         }
+    }
 
-        final int thisid = taskid.getAndIncrement();
-        rawdata.add(new Quartet<>(uuid, plname, location, stored, thisid));
+    private static void enqueue(Quartet<String, String, String, Object, Integer> data) {
+        rawdata.add(data);
         rawsize.incrementAndGet();
-        return thisid;
     }
 
     /**
@@ -591,59 +767,113 @@ public class Timer {
             scheduledrate = -1;
         }
 
-        // Wait for an in-flight run, which stops after its current batch, so changes land in order.
-        boolean locked = false;
-        try {
-            locked = writing.tryLock(SHUTDOWN_WAIT_SECONDS, TimeUnit.SECONDS);
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-        }
+        // An in-flight run stops after the file it is on; waiting for it keeps changes in order.
+        boolean locked = waitForWriter();
+
+        // Newer changes for files the stuck run still holds, saved only after its own.
+        final Map<String, Batch> deferred = new LinkedHashMap<>();
         if (!locked) {
             plugin.getLogger().warning("A save run was still going after " + SHUTDOWN_WAIT_SECONDS
-                    + "s; saving the rest of the queue alongside it.");
+                    + "s; saving the other players' changes while it finishes.");
+            final Map<String, Batch> work;
+            synchronized (queuelock) {
+                work = collect(Integer.MAX_VALUE, System.nanoTime(), true);
+                for (Iterator<Map.Entry<String, Batch>> it = work.entrySet().iterator(); it.hasNext(); ) {
+                    final Map.Entry<String, Batch> entry = it.next();
+                    if (inflight.containsKey(entry.getKey())) {
+                        deferred.put(entry.getKey(), entry.getValue());
+                        it.remove();
+                    }
+                }
+            }
+            saveLeftovers(work);
+
+            locked = waitForWriter();
+            if (!locked) {
+                final int stranded;
+                synchronized (queuelock) {
+                    stranded = inflight.size() + deferred.size();
+                }
+                plugin.getLogger().severe("The save run is still stuck; the changes for " + stranded
+                        + " player files it holds were not saved.");
+                sessions.clear();
+                checkpoints.clear();
+                return;
+            }
         }
 
         try {
-            final int leftover = rawsize.get() + updateSystem.size() + fixes.size() + retries.size();
+            final Map<String, Batch> unfinished;
+            final Map<String, Batch> retried;
+            synchronized (queuelock) {
+                unfinished = new LinkedHashMap<>(inflight);
+                inflight.clear();
+                retried = collectRetries(System.nanoTime(), true);
+            }
+
+            final int leftover = rawsize.get() + updateSystem.size() + fixes.size()
+                    + unfinished.size() + retried.size() + deferred.size();
             if (leftover > 0) {
                 plugin.getLogger().info("Saving " + leftover + " leftover tasks...");
             }
 
-            for (Map.Entry<String, Batch> entry : collect(Integer.MAX_VALUE, System.nanoTime(), true).entrySet()) {
-                final Batch batch = entry.getValue();
-                try {
-                    // No events during shutdown.
-                    boolean saved = writeBatch(entry.getKey(), batch, false);
-                    if (!saved && batch.retrynow) {
-                        // The values that broke it were dropped; one more try for the rest.
-                        batch.retrynow = false;
-                        saved = writeBatch(entry.getKey(), batch, false);
-                    }
-                    if (!saved) {
-                        plugin.getLogger().severe("Unable to save leftover puuids data for " + entry.getKey() + " ("
-                                + batch.error + "). " + batch.changes() + " changes were lost.");
-                    }
-                } catch (Throwable err) {
-                    plugin.getLogger().warning("Unable to save leftover puuids data for " + entry.getKey() + ": " + err);
-                }
+            // Oldest first: what the last run didn't reach, its failures, then everything queued since.
+            saveLeftovers(unfinished);
+            saveLeftovers(retried);
+            saveLeftovers(deferred);
+            final Map<String, Batch> rest;
+            synchronized (queuelock) {
+                rest = collect(Integer.MAX_VALUE, System.nanoTime(), true);
             }
+            saveLeftovers(rest);
         } finally {
-            if (locked) {
-                writing.unlock();
-            }
+            writing.unlock();
         }
 
         sessions.clear();
         checkpoints.clear();
     }
 
+    private static boolean waitForWriter() {
+        try {
+            return writing.tryLock(SHUTDOWN_WAIT_SECONDS, TimeUnit.SECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    private static void saveLeftovers(Map<String, Batch> work) {
+        for (Map.Entry<String, Batch> entry : work.entrySet()) {
+            final Batch batch = entry.getValue();
+            try {
+                // No events during shutdown.
+                boolean saved = writeBatch(entry.getKey(), batch, false);
+                if (!saved && batch.retrynow) {
+                    // The values that broke it were dropped; one more try for the rest.
+                    batch.retrynow = false;
+                    saved = writeBatch(entry.getKey(), batch, false);
+                }
+                if (!saved) {
+                    plugin.getLogger().severe("Unable to save leftover puuids data for " + entry.getKey() + " ("
+                            + batch.error + "). " + batch.changes() + " changes were lost.");
+                }
+            } catch (Throwable err) {
+                plugin.getLogger().warning("Unable to save leftover puuids data for " + entry.getKey() + ": " + err);
+            }
+            batch.rejected.clear();
+        }
+    }
+
     // Data ------------------------------------------------------------------------------
 
-    private static final class Batch {
+    static final class Batch {
         // All of this file's player updates, merged into one.
         private PlayerUpdate update;
         // Plugin writes in the order they were made, by task id.
-        private final LinkedHashMap<Integer, Write> sets = new LinkedHashMap<>();
+        final LinkedHashMap<Integer, Write> sets = new LinkedHashMap<>();
+        // Writes dropped from the last attempt, with why, for TimerFailed.
+        private final Map<Write, String> rejected = new LinkedHashMap<>();
         // Plugin and path -> the ids in sets still writing there.
         private final Map<String, List<Integer>> bykey = new HashMap<>();
         private final List<Consumer<FileConfiguration>> fixes = new ArrayList<>(0);
@@ -667,10 +897,18 @@ public class Timer {
           A value at a path replaces everything written at or below that path before it, and creates any
           missing parent sections itself, so earlier writes to the same path can go. A removal is kept
           after them instead: Bukkit only creates parent sections when setting a value, so dropping an
-          earlier value could change which (empty) sections the file ends up with.
+          earlier value could change which (empty) sections the file ends up with. A list edit builds on
+          what came before it, so it is kept after them too.
          */
-        private void addSet(Quartet<String, String, String, Object, Integer> data) {
-            final String key = data.getPlugin() + '\0' + data.getPath();
+        void addSet(Quartet<String, String, String, Object, Integer> data) {
+            // A clear of the whole plugin has no path, and a key no real path can have.
+            final String key = data.getPath() == null ? data.getPlugin() + '\1' : data.getPlugin() + '\0' + data.getPath();
+
+            if (data.getData() instanceof ListEdit) {
+                sets.put(data.getId(), new Write(key, data, List.of()));
+                bykey.computeIfAbsent(key, k -> new ArrayList<>(1)).add(data.getId());
+                return;
+            }
 
             if (data.getData() != null) {
                 final List<Integer> earlier = bykey.remove(key);
@@ -705,17 +943,17 @@ public class Timer {
             retryable = canretry;
         }
 
-        private int changes() {
+        int changes() {
             return (update == null ? 0 : 1) + sets.size() + fixes.size();
         }
     }
 
     /** A plugin write, with the ids of earlier writes it made unnecessary. */
-    private static final class Write {
+    static final class Write {
         private final String key;
-        private final Quartet<String, String, String, Object, Integer> data;
+        final Quartet<String, String, String, Object, Integer> data;
         // TimerSaved fires for every one of these once the value is on disk.
-        private final int[] ids;
+        final int[] ids;
 
         private Write(String key, Quartet<String, String, String, Object, Integer> data, List<Write> replaced) {
             this.key = key;
@@ -735,6 +973,14 @@ public class Timer {
     }
 
     private record FileFix(String uuid, Consumer<FileConfiguration> change) {
+    }
+
+    /** Writes queued as one, so they always land in the same save. */
+    record Group(List<Quartet<String, String, String, Object, Integer>> items) {
+    }
+
+    /** Adds {@code element} to, or removes its first match from, the String or int list at a path. */
+    record ListEdit(boolean add, Object element, boolean ints) {
     }
 
     private static final class PlayerUpdate {
